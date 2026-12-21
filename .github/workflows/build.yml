@@ -1,0 +1,230 @@
+name: Build Shaderc for iOS ARM64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      SHADERC_REF: v2026.1
+    steps:
+      - name: Fetch Shaderc and pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$SHADERC_REF" https://github.com/google/shaderc.git shaderc
+          cd shaderc
+          python3 utils/git-sync-deps
+          git rev-parse HEAD
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Configure iOS build
+        shell: bash
+        run: |
+          cmake -S shaderc -B build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSHADERC_SKIP_TESTS=ON \
+            -DSHADERC_SKIP_EXAMPLES=ON \
+            -DSHADERC_SKIP_EXECUTABLES=ON \
+            -DSHADERC_SKIP_COPYRIGHT_CHECK=ON \
+            -DSHADERC_ENABLE_WERROR_COMPILE=OFF \
+            -DSPIRV_SKIP_TESTS=ON \
+            -DSPIRV_SKIP_EXECUTABLES=ON \
+            -DENABLE_GLSLANG_BINARIES=OFF \
+            -DBUILD_SHARED_LIBS=OFF
+      - name: Build native libraries
+        run: cmake --build build --target shaderc_shared SPIRV-Tools-shared --parallel 3
+      - name: Package native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          shaderc_lib="$(find build -type f -name 'libshaderc_shared*.dylib' -print | head -n 1)"
+          spirv_lib="$(find build -type f -name 'libSPIRV-Tools-shared*.dylib' -print | head -n 1)"
+          test -n "$shaderc_lib"
+          test -n "$spirv_lib"
+          cp "$shaderc_lib" output/libshaderc.dylib
+          cp "$spirv_lib" output/libSPIRV-Tools-shared.dylib
+          for lib in output/*.dylib; do
+            test "$(lipo -archs "$lib")" = arm64
+            xcrun vtool -show-build "$lib" > "$lib.build.txt"
+            cat "$lib.build.txt"
+            grep -E 'platform[[:space:]]+IOS([[:space:]]|$)' "$lib.build.txt"
+            install_name_tool -id "@rpath/$(basename "$lib")" "$lib"
+            otool -L "$lib"
+            nm -gU "$lib" | awk '{ print $NF }' | sort -u > "$lib.exports.txt"
+          done
+      - name: Verify LWJGL 3.4.1 API exports
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import sys
+          required = {
+            "Shaderc": """
+          shaderc_assemble_into_spv
+          shaderc_compile_into_preprocessed_text
+          shaderc_compile_into_spv
+          shaderc_compile_into_spv_assembly
+          shaderc_compile_options_add_macro_definition
+          shaderc_compile_options_clone
+          shaderc_compile_options_initialize
+          shaderc_compile_options_release
+          shaderc_compile_options_set_auto_bind_uniforms
+          shaderc_compile_options_set_auto_combined_image_sampler
+          shaderc_compile_options_set_auto_map_locations
+          shaderc_compile_options_set_binding_base
+          shaderc_compile_options_set_binding_base_for_stage
+          shaderc_compile_options_set_forced_version_profile
+          shaderc_compile_options_set_generate_debug_info
+          shaderc_compile_options_set_hlsl_16bit_types
+          shaderc_compile_options_set_hlsl_functionality1
+          shaderc_compile_options_set_hlsl_io_mapping
+          shaderc_compile_options_set_hlsl_offsets
+          shaderc_compile_options_set_hlsl_register_set_and_binding
+          shaderc_compile_options_set_hlsl_register_set_and_binding_for_stage
+          shaderc_compile_options_set_include_callbacks
+          shaderc_compile_options_set_invert_y
+          shaderc_compile_options_set_limit
+          shaderc_compile_options_set_max_id_bound
+          shaderc_compile_options_set_nan_clamp
+          shaderc_compile_options_set_optimization_level
+          shaderc_compile_options_set_preserve_bindings
+          shaderc_compile_options_set_source_language
+          shaderc_compile_options_set_suppress_warnings
+          shaderc_compile_options_set_target_env
+          shaderc_compile_options_set_target_spirv
+          shaderc_compile_options_set_vulkan_rules_relaxed
+          shaderc_compile_options_set_warnings_as_errors
+          shaderc_compiler_initialize
+          shaderc_compiler_release
+          shaderc_get_spv_version
+          shaderc_parse_version_profile
+          shaderc_result_get_bytes
+          shaderc_result_get_compilation_status
+          shaderc_result_get_error_message
+          shaderc_result_get_length
+          shaderc_result_get_num_errors
+          shaderc_result_get_num_warnings
+          shaderc_result_release
+          """.split(),
+            "SPV": """
+          spvBinaryDestroy
+          spvBinaryParse
+          spvBinaryToText
+          spvContextCreate
+          spvContextDestroy
+          spvDiagnosticCreate
+          spvDiagnosticDestroy
+          spvDiagnosticPrint
+          spvFuzzerOptionsCreate
+          spvFuzzerOptionsDestroy
+          spvFuzzerOptionsEnableAllPasses
+          spvFuzzerOptionsEnableFuzzerPassValidation
+          spvFuzzerOptionsEnableReplayValidation
+          spvFuzzerOptionsSetRandomSeed
+          spvFuzzerOptionsSetReplayRange
+          spvFuzzerOptionsSetShrinkerStepLimit
+          spvOpcodeString
+          spvOptimizerOptionsCreate
+          spvOptimizerOptionsDestroy
+          spvOptimizerOptionsSetMaxIdBound
+          spvOptimizerOptionsSetPreserveBindings
+          spvOptimizerOptionsSetPreserveSpecConstants
+          spvOptimizerOptionsSetRunValidator
+          spvOptimizerOptionsSetValidatorOptions
+          spvParseTargetEnv
+          spvParseVulkanEnv
+          spvReducerOptionsCreate
+          spvReducerOptionsDestroy
+          spvReducerOptionsSetFailOnValidationError
+          spvReducerOptionsSetStepLimit
+          spvReducerOptionsSetTargetFunction
+          spvSoftwareVersionDetailsString
+          spvSoftwareVersionString
+          spvTargetEnvDescription
+          spvTextDestroy
+          spvTextToBinary
+          spvTextToBinaryWithOptions
+          spvValidate
+          spvValidateBinary
+          spvValidateWithOptions
+          spvValidatorOptionsCreate
+          spvValidatorOptionsDestroy
+          spvValidatorOptionsSetAllowLocalSizeId
+          spvValidatorOptionsSetAllowOffsetTextureOperand
+          spvValidatorOptionsSetAllowVulkan32BitBitwise
+          spvValidatorOptionsSetBeforeHlslLegalization
+          spvValidatorOptionsSetFriendlyNames
+          spvValidatorOptionsSetRelaxBlockLayout
+          spvValidatorOptionsSetRelaxLogicalPointer
+          spvValidatorOptionsSetRelaxStoreStruct
+          spvValidatorOptionsSetScalarBlockLayout
+          spvValidatorOptionsSetSkipBlockLayout
+          spvValidatorOptionsSetUniformBufferStandardLayout
+          spvValidatorOptionsSetUniversalLimit
+          spvValidatorOptionsSetWorkgroupScalarBlockLayout
+          """.split(),
+            "SPVOptimizer": """
+          spvOptimizerCreate
+          spvOptimizerDestroy
+          spvOptimizerRegisterLegalizationPasses
+          spvOptimizerRegisterPassFromFlag
+          spvOptimizerRegisterPassesFromFlags
+          spvOptimizerRegisterPassesFromFlagsWhilePreservingTheInterface
+          spvOptimizerRegisterPerformancePasses
+          spvOptimizerRegisterSizePasses
+          spvOptimizerRun
+          spvOptimizerSetMessageConsumer
+          """.split(),
+          }
+          exports = {
+              "Shaderc": Path("output/libshaderc.dylib.exports.txt"),
+              "SPV": Path("output/libSPIRV-Tools-shared.dylib.exports.txt"),
+              "SPVOptimizer": Path("output/libshaderc.dylib.exports.txt"),
+          }
+          missing = []
+          for name, symbols in required.items():
+              available = set(exports[name].read_text().split())
+              absent = [symbol for symbol in symbols if "_" + symbol not in available]
+              print(f"{name}: {len(symbols)-len(absent)}/{len(symbols)} required exports available")
+              missing.extend(f"{name}: {symbol}" for symbol in absent)
+          if missing:
+              print("Missing symbols:\n" + "\n".join(missing), file=sys.stderr)
+              sys.exit(1)
+          PYTHON
+      - name: Record build provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "Shaderc: $(git -C shaderc rev-parse HEAD)"
+            echo "SPIRV-Tools: $(git -C shaderc/third_party/spirv-tools rev-parse HEAD)"
+            echo "SPIRV-Headers: $(git -C shaderc/third_party/spirv-headers rev-parse HEAD)"
+            echo "glslang: $(git -C shaderc/third_party/glslang rev-parse HEAD)"
+            xcodebuild -version
+          } > output/build-info.txt
+          cp shaderc/LICENSE output/LICENSE-shaderc.txt
+          cp shaderc/third_party/spirv-tools/LICENSE output/LICENSE-spirv-tools.txt
+          cp shaderc/third_party/spirv-headers/LICENSE output/LICENSE-spirv-headers.txt
+          cp shaderc/third_party/glslang/LICENSE.txt output/LICENSE-glslang.txt
+          (cd output && shasum -a 256 ./*.dylib > SHA256SUMS)
+      - name: Upload Shaderc iOS ARM64
+        uses: actions/upload-artifact@v4
+        with:
+          name: Shaderc-iOS-ARM64
+          path: output/
+          if-no-files-found: error
